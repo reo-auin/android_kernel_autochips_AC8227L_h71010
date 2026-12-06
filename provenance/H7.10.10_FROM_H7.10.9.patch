@@ -1,0 +1,190 @@
+--- a/drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.c
++++ b/drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.c
+@@ -11,6 +11,8 @@
+ #include <linux/ioport.h>
+ #include <linux/platform_device.h>
+ #include <linux/dma-mapping.h>
++#include <linux/clk.h>
++#include <linux/of.h>
+ #include <linux/device.h>
+ #include <linux/fs.h>
+ #include <linux/interrupt.h>
+@@ -79,6 +81,152 @@
+ static struct cdev *disp_cdev;
+ static struct class *disp_class;
+ struct disp_device disp_dev;
++
++#define DDP_CLK_DIAG_NAME_LEN 64
++#define DDP_CLK_DIAG_COUNT 6
++struct ddp_clk_diag_entry {
++	const char *label;
++	DISP_DTS_REG_ENUM module;
++	unsigned int index;
++	bool mapped_by_driver;
++	bool attempted;
++	int lookup_error;
++	int provider_error;
++	unsigned long observed_jiffies;
++	char requested[DDP_CLK_DIAG_NAME_LEN];
++	char ccf_name[DDP_CLK_DIAG_NAME_LEN];
++	char parent_name[DDP_CLK_DIAG_NAME_LEN];
++	char provider_compatible[DDP_CLK_DIAG_NAME_LEN];
++	char provider_node[DDP_CLK_DIAG_NAME_LEN];
++};
++
++static DEFINE_SPINLOCK(ddp_clk_diag_lock);
++static struct ddp_clk_diag_entry ddp_clk_diag[DDP_CLK_DIAG_COUNT] = {
++	{ .label = "dsi0_engine", .module = DISP_REG_DSI, .index = 0,
++	  .mapped_by_driver = true,
++	  .requested = "clk_dsi_engine" },
++	{ .label = "dsi0_digital", .module = DISP_REG_DSI, .index = 1,
++	  .mapped_by_driver = true,
++	  .requested = "clk_dsi_dig" },
++	{ .label = "ufoe", .module = DISP_REG_UFOE, .index = 0,
++	  .mapped_by_driver = true,
++	  .requested = "clk_disp_ufoe" },
++	{ .label = "mipi0_pll_alias", .module = DISP_REG_MIPI, .index = 0,
++	  .mapped_by_driver = true, .requested = "clk_mipipll" },
++	{ .label = "mipi_div2", .module = DISP_REG_MIPI, .index = 1,
++	  .requested = "clk_mipipll_d2" },
++	{ .label = "mipi_div4", .module = DISP_REG_MIPI, .index = 2,
++	  .requested = "clk_mipipll_d4" },
++};
++
++static int ddp_clk_diag_index(DISP_DTS_REG_ENUM module, unsigned int index)
++{
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ddp_clk_diag); i++)
++		if (ddp_clk_diag[i].module == module &&
++		    ddp_clk_diag[i].index == index)
++			return i;
++	return -1;
++}
++
++static void ddp_clk_diag_record(struct platform_device *pdev,
++				DISP_DTS_REG_ENUM module, unsigned int index,
++				const char *requested, struct clk *clk)
++{
++	struct ddp_clk_diag_entry sample, *entry;
++	struct of_phandle_args spec;
++	struct clk *parent;
++	unsigned long flags;
++	const char *value;
++	int slot = ddp_clk_diag_index(module, index);
++	int ret;
++
++	if (slot < 0)
++		return;
++	entry = &ddp_clk_diag[slot];
++	spin_lock_irqsave(&ddp_clk_diag_lock, flags);
++	sample = *entry;
++	spin_unlock_irqrestore(&ddp_clk_diag_lock, flags);
++	sample.attempted = true;
++	sample.observed_jiffies = jiffies;
++	strlcpy(sample.requested, requested ? requested : "name_missing",
++		sizeof(sample.requested));
++	sample.ccf_name[0] = '\0';
++	sample.parent_name[0] = '\0';
++	sample.provider_compatible[0] = '\0';
++	sample.provider_node[0] = '\0';
++	sample.lookup_error = IS_ERR_OR_NULL(clk) ?
++		(clk ? PTR_ERR(clk) : -EINVAL) : 0;
++	sample.provider_error = -ENOENT;
++
++	if (requested) {
++		ret = of_property_match_string(pdev->dev.of_node, "clock-names",
++					       requested);
++		if (ret >= 0) {
++			sample.provider_error = of_parse_phandle_with_args(
++				pdev->dev.of_node, "clocks", "#clock-cells", ret,
++				&spec);
++		} else {
++			sample.provider_error = ret;
++		}
++		if (!sample.provider_error) {
++			if (!of_property_read_string(spec.np, "compatible", &value))
++				strlcpy(sample.provider_compatible, value,
++					sizeof(sample.provider_compatible));
++			strlcpy(sample.provider_node, of_node_full_name(spec.np),
++				sizeof(sample.provider_node));
++			of_node_put(spec.np);
++		}
++	}
++	if (!sample.lookup_error) {
++		value = __clk_get_name(clk);
++		if (value)
++			strlcpy(sample.ccf_name, value, sizeof(sample.ccf_name));
++		parent = clk_get_parent(clk);
++		if (parent && (value = __clk_get_name(parent)))
++			strlcpy(sample.parent_name, value,
++				sizeof(sample.parent_name));
++	}
++	spin_lock_irqsave(&ddp_clk_diag_lock, flags);
++	ddp_clk_diag[slot] = sample;
++	spin_unlock_irqrestore(&ddp_clk_diag_lock, flags);
++}
++
++void ddp_report_clock_handle_diagnostics(void)
++{
++	struct ddp_clk_diag_entry sample;
++	unsigned long flags, age_ms;
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(ddp_clk_diag); i++) {
++		spin_lock_irqsave(&ddp_clk_diag_lock, flags);
++		sample = ddp_clk_diag[i];
++		spin_unlock_irqrestore(&ddp_clk_diag_lock, flags);
++		age_ms = sample.attempted ?
++			jiffies_to_msecs(jiffies - sample.observed_jiffies) : 0;
++		if (!sample.attempted && !sample.mapped_by_driver)
++			pr_info("H7_CLK_HANDLE label=%s lookup=not_requested requested=%s provider=unknown ccf_name=unknown parent=unknown age_ms=unknown stage=none identity_only=1 enable_state=unknown phy_ready=unknown reason=active_driver_has_no_clock_name_mapping\n",
++				sample.label, sample.requested);
++		else if (!sample.attempted)
++			pr_info("H7_CLK_HANDLE label=%s lookup=not_attempted requested=%s provider=unknown ccf_name=unknown parent=unknown age_ms=unknown stage=none identity_only=1 enable_state=unknown phy_ready=unknown reason=probe_lookup_not_reached\n",
++				sample.label, sample.requested[0] ? sample.requested : "unknown");
++		else if (sample.lookup_error)
++			pr_info("H7_CLK_HANDLE label=%s lookup=error requested=%s errno=%d provider_lookup=%s provider_errno=%d provider_compatible=%s provider_node=%s age_ms=%lu stage=devm_clk_get identity_only=1 enable_state=unknown phy_ready=unknown reason=clock_lookup_failed\n",
++				sample.label, sample.requested, sample.lookup_error,
++				sample.provider_error ? "error" : "ok", sample.provider_error,
++				sample.provider_compatible[0] ? sample.provider_compatible : "unknown",
++				sample.provider_node[0] ? sample.provider_node : "unknown", age_ms);
++		else
++			pr_info("H7_CLK_HANDLE label=%s lookup=ok requested=%s ccf_name=%s parent=%s provider_lookup=%s provider_errno=%d provider_compatible=%s provider_node=%s age_ms=%lu stage=devm_clk_get identity_only=1 enable_state=unknown phy_ready=unknown\n",
++				sample.label, sample.requested,
++				sample.ccf_name[0] ? sample.ccf_name : "unknown",
++				sample.parent_name[0] ? sample.parent_name : "none",
++				sample.provider_error ? "error" : "ok", sample.provider_error,
++				sample.provider_compatible[0] ? sample.provider_compatible : "unknown",
++				sample.provider_node[0] ? sample.provider_node : "unknown", age_ms);
++	}
++}
+ /* ION */
+ unsigned char ion_init = 0;
+ unsigned char dma_init = 0;
+@@ -3365,6 +3513,7 @@
+ 	/*For CCF*/
+ 	for (i = 0; i < MAX_CLK_NUM_OF_ONE_MODULE; i++) {
+ 		clk[i] = devm_clk_get(&pdev->dev, disp_clk_name_spy(id, i));
++		ddp_clk_diag_record(pdev, id, i, disp_clk_name_spy(id, i), clk[i]);
+ 		if (IS_ERR(clk[i])) {
+ 			/* DISP_ERR("dispsys %s devm_clk_get failed\n", disp_clk_name_spy(id, i)); */
+ 			break;
+--- a/drivers/misc/mediatek/video/mt8127/videox/disp_hal.c
++++ b/drivers/misc/mediatek/video/mt8127/videox/disp_hal.c
+@@ -12,6 +12,7 @@
+ #include "disp_drv_platform.h"
+ #include "lcm_drv.h"
+ #include "disp_hal.h"
++#include "ddp_drv.h"
+ #include "lcd_drv.h"
+ #include "lcd_reg.h"
+ #include "dpi_drv.h"
+@@ -668,6 +669,7 @@
+ 		!IS_ERR_OR_NULL(READ_ONCE(disp_dev.clk_map[DISP_REG_DSI][1])),
+ 		!IS_ERR_OR_NULL(READ_ONCE(disp_dev.clk_map[DISP_REG_UFOE][0])),
+ 		DPI_DriverPowerClaim(), DSI_DriverPowerClaim());
++	ddp_report_clock_handle_diagnostics();
+ 	/* Values decoded by get_params(), before the selector rejects DSI. */
+ 	pr_info("H7_DSI_PREWRITE source=lcm_params mode=%u lanes=%u pll_mhz=%u width=%u height=%u phy_sampled=0\n",
+ 		s_lcm_params.dsi.mode, s_lcm_params.dsi.LANE_NUM,

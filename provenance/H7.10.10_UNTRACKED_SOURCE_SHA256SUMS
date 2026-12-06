@@ -1,0 +1,4 @@
+6cd8d71ab7153c0b007fb3030d6c1ce8e7b131f4c37d8a96406f9a65d96c1872  drivers/misc/mediatek/base/power/mt8127/mt_ac8227l_clock_snapshot.c
+b21eac40329e0245d95f560876daebb1f5c08621eafb5210c71d4fa992dce009  drivers/misc/mediatek/base/power/mt8127/mt_ac8227l_h6_cpu_test.c
+dff1ae8ef15845004fbd442d6385d7be60678d212f7d6c2f84c5e6d878b1f9a7  drivers/misc/mediatek/lcm/cpt_clap070wp03xg_lvds/panel_tuple_parser.h
+77552f337af277c99df4e7326c03bb4578ded60a8af69eb52c354e9761708b44  include/linux/soc/mediatek/mtk-scpsys.h

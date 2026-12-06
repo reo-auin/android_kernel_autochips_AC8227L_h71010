@@ -1,0 +1,235 @@
+--- a/drivers/soc/mediatek/mtk-scpsys-mt8127.c
++++ b/drivers/soc/mediatek/mtk-scpsys-mt8127.c
+@@ -19,7 +19,10 @@
+ #include <linux/regmap.h>
+ #include <linux/pm_domain.h>
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
++#include <linux/spinlock.h>
+ #include <linux/soc/mediatek/infracfg.h>
++#include <linux/soc/mediatek/mtk-scpsys.h>
+ #include <dt-bindings/power/mt8127-power.h>
+ #include <linux/mfd/syscon.h>
+ 
+@@ -135,6 +138,58 @@
+ 	struct regmap *infracfg;
+ };
+ 
++/* Keep a value copy: the provider's devm mapping may disappear on unbind. */
++static DEFINE_SPINLOCK(disp_ack_lock);
++static struct mtk_scpsys_disp_ack last_disp_ack;
++
++static enum mtk_scpsys_disp_ack_state
++scpsys_disp_ack_classify(bool valid, bool safe, u32 status1, u32 status2)
++{
++	status1 &= MTK_SCPSYS_DISP_ACK_MASK;
++	status2 &= MTK_SCPSYS_DISP_ACK_MASK;
++	if (!valid || !safe || status1 != status2)
++		return MTK_SCPSYS_DISP_ACK_UNKNOWN;
++	if (status1 == MTK_SCPSYS_DISP_ACK_MASK)
++		return MTK_SCPSYS_DISP_ACK_ON;
++	if (status1 == 0)
++		return MTK_SCPSYS_DISP_ACK_OFF;
++	return MTK_SCPSYS_DISP_ACK_UNKNOWN;
++}
++
++static void scpsys_disp_ack_store(bool valid, bool safe, u32 status1,
++				  u32 status2,
++				  enum mtk_scpsys_disp_ack_stage stage)
++{
++	struct mtk_scpsys_disp_ack sample;
++	unsigned long flags;
++
++	sample.status1 = status1 & MTK_SCPSYS_DISP_ACK_MASK;
++	sample.status2 = status2 & MTK_SCPSYS_DISP_ACK_MASK;
++	sample.observed_jiffies = jiffies;
++	sample.stage = stage;
++	sample.valid = valid;
++	sample.safe = safe;
++	sample.state = scpsys_disp_ack_classify(valid, safe,
++						       sample.status1,
++						       sample.status2);
++	spin_lock_irqsave(&disp_ack_lock, flags);
++	last_disp_ack = sample;
++	spin_unlock_irqrestore(&disp_ack_lock, flags);
++}
++
++int mtk_scpsys_get_last_disp_ack(struct mtk_scpsys_disp_ack *ack)
++{
++	unsigned long flags;
++
++	if (!ack)
++		return -EINVAL;
++	spin_lock_irqsave(&disp_ack_lock, flags);
++	*ack = last_disp_ack;
++	spin_unlock_irqrestore(&disp_ack_lock, flags);
++	return ack->valid ? 0 : -ENODATA;
++}
++EXPORT_SYMBOL_GPL(mtk_scpsys_get_last_disp_ack);
++
+ static int scpsys_power_on(struct generic_pm_domain *genpd)
+ {
+ 	struct scp_domain *scpd = container_of(genpd, struct scp_domain, pmd);
+@@ -345,8 +400,11 @@
+ 	struct generic_pm_domain *pmd = &scpd->pmd;
+ 	u32 status1_a = 0, status2_a = 0, ctl_a = 0, bus_a = 0;
+ 	u32 status1_b = 0, status2_b = 0, ctl_b = 0, bus_b = 0;
+-	bool stable, active;
++	bool stable, active, inactive, safe;
+ 	int ret;
++
++	scpsys_disp_ack_store(false, false, 0, 0,
++			      MTK_SCPSYS_DISP_ACK_STAGE_PROBE_START);
+ 
+ 	if (!IS_ENABLED(CONFIG_PM) || !IS_ENABLED(CONFIG_PM_RUNTIME)) {
+ 		dev_err(&pdev->dev,
+@@ -360,6 +418,8 @@
+ 		ret = scpsys_ac8227l_disp_snapshot(scp, &status1_b, &status2_b,
+ 						   &ctl_b, &bus_b);
+ 	if (ret) {
++		scpsys_disp_ack_store(false, false, status1_b, status2_b,
++				      MTK_SCPSYS_DISP_ACK_STAGE_PROBE_READ_ERROR);
+ 		dev_err(&pdev->dev,
+ 			"H7_DISP_PD_GATE withheld: read error=%d first=%08x/%08x ctl=%08x bus=%08x\n",
+ 			ret, status1_a, status2_a, ctl_a, bus_a);
+@@ -377,6 +437,16 @@
+ 		  AC8227L_DISP_CTL_ACTIVE) &&
+ 		 !(ctl_b & AC8227L_DISP_CTL_INACTIVE) &&
+ 		 !(bus_b & AC8227L_DISP_BUS_PROT);
++	inactive = !(status1_b & DIS_PWR_STA_MASK) &&
++		   !(status2_b & DIS_PWR_STA_MASK) &&
++		   !(ctl_b & AC8227L_DISP_CTL_ACTIVE) &&
++		   (ctl_b & AC8227L_DISP_CTL_INACTIVE) ==
++			AC8227L_DISP_CTL_INACTIVE &&
++		   (bus_b & AC8227L_DISP_BUS_PROT) ==
++			AC8227L_DISP_BUS_PROT;
++	safe = stable && (active || inactive);
++	scpsys_disp_ack_store(true, safe, status1_b, status2_b,
++			      MTK_SCPSYS_DISP_ACK_STAGE_PROBE_SNAPSHOT);
+ 
+ 	dev_info(&pdev->dev,
+ 		 "H7_DISP_PD_GATE status=%08x/%08x ctl=%08x infra_prot=%08x stable=%u active=%u decision=%s\n",
+--- a/drivers/misc/mediatek/video/mt8127/videox/disp_hal.c
++++ b/drivers/misc/mediatek/video/mt8127/videox/disp_hal.c
+@@ -1,8 +1,10 @@
+ #include <linux/delay.h>
++#include <linux/jiffies.h>
+ #include <linux/types.h>
+ #include <linux/types.h>
+ #include <linux/slab.h>
+ #include <linux/vmalloc.h>
++#include <linux/soc/mediatek/mtk-scpsys.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+ #include <asm/memory.h>
+@@ -584,6 +586,64 @@
+ 	return h7_dsi_phy_missing_prerequisites(established) == 0;
+ }
+ 
++static const char *disphal_disp_ack_state_name(enum mtk_scpsys_disp_ack_state state)
++{
++	switch (state) {
++	case MTK_SCPSYS_DISP_ACK_ON:
++		return "on";
++	case MTK_SCPSYS_DISP_ACK_OFF:
++		return "off";
++	default:
++		return "unknown";
++	}
++}
++
++static const char *disphal_disp_ack_stage_name(enum mtk_scpsys_disp_ack_stage stage)
++{
++	switch (stage) {
++	case MTK_SCPSYS_DISP_ACK_STAGE_PROBE_START:
++		return "probe_start";
++	case MTK_SCPSYS_DISP_ACK_STAGE_PROBE_READ_ERROR:
++		return "probe_read_error";
++	case MTK_SCPSYS_DISP_ACK_STAGE_PROBE_SNAPSHOT:
++		return "probe_snapshot";
++	default:
++		return "none";
++	}
++}
++
++static void disphal_report_disp_ack(void)
++{
++	struct mtk_scpsys_disp_ack ack;
++	unsigned long age_ms = 0;
++	char age_text[24];
++	int ret;
++	const char *reason;
++
++	memset(&ack, 0, sizeof(ack));
++	ret = mtk_scpsys_get_last_disp_ack(&ack);
++	if (ack.valid) {
++		age_ms = jiffies_to_msecs(jiffies - ack.observed_jiffies);
++		snprintf(age_text, sizeof(age_text), "%lu", age_ms);
++	} else {
++		strlcpy(age_text, "unknown", sizeof(age_text));
++	}
++	if (ret)
++		reason = "provider_sample_unavailable";
++	else if (ack.status1 != ack.status2)
++		reason = "dual_status_disagreement";
++	else if (!ack.safe)
++		reason = "provider_observation_unsafe";
++	else if (ack.state == MTK_SCPSYS_DISP_ACK_UNKNOWN)
++		reason = "unrecognized_ack";
++	else
++		reason = "none";
++	pr_info("H7_DISP_ACK source=scpsys_provider_cache observation=most_recent current=0 state=%s status=%#x/%#x mask=%#x safe=%u age_ms=%s stage=%s reason=%s\n",
++		disphal_disp_ack_state_name(ack.state), ack.status1,
++		ack.status2, MTK_SCPSYS_DISP_ACK_MASK, ack.safe, age_text,
++		disphal_disp_ack_stage_name(ack.stage), reason);
++}
++
+ static void disphal_report_dsi_handoff(void)
+ {
+ 	unsigned int mipi_map_valid;
+@@ -615,6 +675,7 @@
+ 	pr_info("H7_DSI_PHY_GATE stage=selector sample=skipped safe_read_eligible=%u mipi_map_valid=%u domain_state=unknown clock_state=unknown read_contract=unknown shared_owner=unknown missing_mask=%#x missing_map=%u missing_domain_state=1 missing_clock_state=1 missing_read_contract=1 missing_owner_state=1\n",
+ 		h7_dsi_phy_sample_eligible(established), mipi_map_valid, missing,
+ 		!!(missing & H7_DSI_PHY_REQ_MIPI_MAP));
++	disphal_report_disp_ack();
+ }
+ 
+ LCM_DRIVER *disphal_get_lcm_driver(const char *lcm_name, unsigned int *lcm_index)
+--- /dev/null
++++ b/include/linux/soc/mediatek/mtk-scpsys.h
+@@ -0,0 +1,35 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_SOC_MEDIATEK_MTK_SCPSYS_H
++#define _LINUX_SOC_MEDIATEK_MTK_SCPSYS_H
++
++#include <linux/types.h>
++
++#define MTK_SCPSYS_DISP_ACK_MASK 0x00000008U
++
++enum mtk_scpsys_disp_ack_state {
++	MTK_SCPSYS_DISP_ACK_UNKNOWN = 0,
++	MTK_SCPSYS_DISP_ACK_OFF,
++	MTK_SCPSYS_DISP_ACK_ON,
++};
++
++enum mtk_scpsys_disp_ack_stage {
++	MTK_SCPSYS_DISP_ACK_STAGE_NONE = 0,
++	MTK_SCPSYS_DISP_ACK_STAGE_PROBE_START,
++	MTK_SCPSYS_DISP_ACK_STAGE_PROBE_READ_ERROR,
++	MTK_SCPSYS_DISP_ACK_STAGE_PROBE_SNAPSHOT,
++};
++
++/* Historical provider-owned observation; it is not a live status read. */
++struct mtk_scpsys_disp_ack {
++	u32 status1;
++	u32 status2;
++	unsigned long observed_jiffies;
++	enum mtk_scpsys_disp_ack_stage stage;
++	enum mtk_scpsys_disp_ack_state state;
++	bool valid;
++	bool safe;
++};
++
++int mtk_scpsys_get_last_disp_ack(struct mtk_scpsys_disp_ack *ack);
++
++#endif /* _LINUX_SOC_MEDIATEK_MTK_SCPSYS_H */

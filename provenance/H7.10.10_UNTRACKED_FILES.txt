@@ -1,0 +1,4 @@
+drivers/misc/mediatek/base/power/mt8127/mt_ac8227l_clock_snapshot.c
+drivers/misc/mediatek/base/power/mt8127/mt_ac8227l_h6_cpu_test.c
+drivers/misc/mediatek/lcm/cpt_clap070wp03xg_lvds/panel_tuple_parser.h
+include/linux/soc/mediatek/mtk-scpsys.h

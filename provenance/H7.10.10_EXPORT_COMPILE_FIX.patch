@@ -1,0 +1,7 @@
+--- a/drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.c
++++ b/drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.c
+@@ -13,3 +13,4 @@
+ #include <linux/dma-mapping.h>
+ #include <linux/clk.h>
++#include <linux/clk-provider.h>
+ #include <linux/of.h>

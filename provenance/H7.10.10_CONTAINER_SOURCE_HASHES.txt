@@ -1,0 +1,17 @@
+Container source target: /tmp/h71010-b53/src
+Git base: 3b0022b6254ea49b381c1066c5ab18e22b6204fb
+The full dirty tracked diff is H7.10.10_TRACKED_FROM_HEAD.patch; four untracked paths are listed in H7.10.10_UNTRACKED_FILES.txt.
+
+Raw container H7.10.10 source hashes before the separately recorded export compile include:
+8aac7c2d0a0bc24148acc61deb4c5c29460d4274ff62a04a5dad3a6bac49d680  drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.c
+b7b45e6206cd4c79f11f5527cd1a2af4aeb38c62f0bd07db3f64a39f33cc4c2e  drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.h
+63b51e88b51f76cd8b560a8ec76ff66dee58b120a52f5a00fdbee77b9ae43b81  drivers/misc/mediatek/video/mt8127/videox/disp_hal.c
+80207dc5125123d0792b238808814a971814bd4144fdfcc332868581d7f2c7a1  H7.10.10_FROM_H7.10.9.patch
+
+Retained H7.10.9 base hashes for the same source files:
+894d0b17b53e47f5d6b7e84ab5819c42311a06db070d25abdfae859c3e2609f3  drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.c
+253e7d485c28edbd3f26c9410e601b33e721217707a76f9f82979966215c5cf0  drivers/misc/mediatek/video/mt8127/dispsys/ddp_drv.h
+0f6fc42e2fb5f82abab6ad54bd51e4bd4209509e627a8b53e213c698f8d9ddbe  drivers/misc/mediatek/video/mt8127/videox/disp_hal.c
+
+Export-only compile fix:
+Included <linux/clk-provider.h> in ddp_drv.c to declare __clk_get_name. The original three-file H7.10.10 delta remains unmodified and is followed by H7.10.10_EXPORT_COMPILE_FIX.patch in this export.
